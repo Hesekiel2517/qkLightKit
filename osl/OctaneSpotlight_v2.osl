@@ -1,0 +1,120 @@
+// ============================================================================
+//  OctaneSpotlight_v2.osl  -  spotlight light distribution with photometric
+//                             angles (Beam / Field) instead of five shape sliders
+// ----------------------------------------------------------------------------
+//  Setup (unchanged from v1):
+//    1) OSL texture node into the light's Distribution input.
+//    2) Plug a *Spherical projection* into the "Projection" pin.
+//
+//  Idea:
+//    Real spotlights are specified by two angles:
+//      Beam  = full angle at which the intensity has dropped to 50 %
+//      Field = full angle at which it has dropped to 10 %
+//    The ratio Field/Beam gives the whole curve:
+//      ~1.1  hard edge     (profile spot, lens spot)
+//      ~1.4  balanced      (PAR, Dedolight)
+//      ~2.0  soft, peaky   (Fresnel, open reflectors)
+//    So Beam + Field replace the sliders Cone, Shape, EdgeSharp and
+//    HotspotSize from v1. Beam corresponds to the old Cone.
+//
+//  Curve: I(t) = exp(-ln2 * (t/b)^p), p chosen so that I(f) = 0.1
+//         (t = angle to the axis, b = Beam/2, f = Field/2)
+//         -> I(b) = 0.5 and I(f) = 0.1 exactly, smooth, no kink.
+//
+//  Controls:
+//    Beam       - beam angle at 50 % (degrees, full)
+//    Field      - beam angle at 10 % (degrees, full), > Beam
+//    Spill      - stray light outside the cone (0..1 = 0..3 % of the centre)
+//    Hotspot    - boosts the core (Beam/3), 0 = off
+//    Fringe     - colour fringe at the edge like Fresnel lenses (0 = off)
+//    KeepFlux   - 1: zooming narrower makes the centre brighter (flux is kept,
+//                 like a real spot/flood zoom); 0: centre stays the same
+//    Intensity, Kelvin, UseKelvin, Tint
+// ============================================================================
+
+float sl_profile(float t, float hb, float hf)
+{
+    // ln(ln(10)/ln(2)) = ln(3.321928) = 1.200645
+    float r = max(hf / hb, 1.02);
+    float p = 1.200645 / log(r);
+    return exp(-0.693147 * pow(t / hb, p));
+}
+
+// Kelvin -> linear RGB, luminance 1 (identical to SL_SpotLobe.osl)
+color sl_kelvin(float K)
+{
+    float t = clamp(K, 1000.0, 12000.0) / 100.0;
+    float r, g, b;
+    if (t <= 66.0) r = 1.0;
+    else           r = clamp(1.29293618606 * pow(t - 60.0, -0.1332047592), 0.0, 1.0);
+    if (t <= 66.0) g = clamp(0.39008157876 * log(t) - 0.63184144378, 0.0, 1.0);
+    else           g = clamp(1.12989086089 * pow(t - 60.0, -0.0755148492), 0.0, 1.0);
+    if      (t >= 66.0) b = 1.0;
+    else if (t <= 19.0) b = 0.0;
+    else                b = clamp(0.54320678911 * log(t - 10.0) - 1.19625408914, 0.0, 1.0);
+    r = pow(r, 2.2);
+    g = pow(g, 2.2);
+    b = pow(b, 2.2);
+    float lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return color(r, g, b) / max(lum, 1e-4);
+}
+
+shader OctaneSpotlight_v2(
+    float Beam      = 24.0  [[ float min = 1.0,  float max = 120.0, string label = "Beam (50%)" ]],
+    float Field     = 40.0  [[ float min = 1.5,  float max = 160.0, string label = "Field (10%)" ]],
+    float Spill     = 0.3   [[ float min = 0.0,  float max = 1.0,  string label = "Spill" ]],
+    float Hotspot   = 0.0   [[ float min = 0.0,  float max = 1.0  ]],
+    float Fringe    = 0.0   [[ float min = 0.0,  float max = 1.0,  string label = "Color Fringe" ]],
+    int   KeepFlux  = 0     [[ int min = 0, int max = 1, string label = "Zoom Keeps Flux" ]],
+    float Intensity = 1.0   [[ float min = 0.0,  float max = 100.0 ]],
+    float Kelvin    = 5600.0 [[ float min = 1000.0, float max = 12000.0 ]],
+    int   UseKelvin = 0     [[ int min = 0, int max = 1 ]],
+    color Tint      = color(1, 1, 1),
+
+    point  Projection = point(u, v, 0)
+        [[ string label = "Projection", string inputType = "projection:spherical" ]],
+    matrix UVTransform = 1
+        [[ string label = "UV transform", string type = "uvw" ]],
+
+    output color Cout = 0,
+    output float Fout = 0)
+{
+    // angle to the beam axis (as in v1: V of the spherical projection = latitude)
+    point pp = transform(1.0 / UVTransform, Projection);
+    float t = pp[1] * 180.0;
+
+    float hb = max(Beam * 0.5, 0.25);
+    float hf = max(Field * 0.5, hb * 1.02);
+
+    // ---- core + hotspot + spill -----------------------------------------
+    float core = sl_profile(t, hb, hf);
+    float hot  = Hotspot * exp(-0.693147 * pow(t / (hb / 3.0), 2.0));
+    float sp   = Spill * 0.03 * exp(-0.693147 * pow(t / (hf * 2.5), 2.0));
+    float val  = core * (1.0 + hot) + sp;
+
+    // Behind the spotlight (> 90 degrees) there is no light.
+    if (t > 90.0) val = 0.0;
+
+    // ---- Zoom: keep the flux (reference Beam 30 degrees) ------------------
+    float zoom = 1.0;
+    if (KeepFlux) zoom = pow(30.0 / max(Beam, 1.0), 2.0);
+
+    // ---- Colour ---------------------------------------------------------
+    color base = Tint;
+    if (UseKelvin) base = Tint * sl_kelvin(Kelvin);
+
+    // Fringe: red/green/blue edge slightly shifted -> warmer rim,
+    // cooler core, like Fresnel lenses. Only when > 0, otherwise grey.
+    color c = color(val, val, val);
+    if (Fringe > 0.0) {
+        float k  = 0.06 * Fringe;
+        float vr = sl_profile(t, hb * (1.0 + k), hf * (1.0 + k)) * (1.0 + hot) + sp;
+        float vb = sl_profile(t, hb * (1.0 - k), hf * (1.0 - k)) * (1.0 + hot) + sp;
+        if (t > 90.0) { vr = 0.0; vb = 0.0; }
+        c = color(vr, val, vb);
+    }
+
+    float s = Intensity * zoom;
+    Fout = val * s;
+    Cout = base * c * s;
+}
